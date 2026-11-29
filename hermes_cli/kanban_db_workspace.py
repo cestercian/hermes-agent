@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -62,6 +63,10 @@ def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProce
     env = noninteractive_repo_git_env(repo_root)
     if env is None:
         return subprocess.CompletedProcess(["git", "-C", str(repo_root), *args], 1, "", FILTER_DISCOVERY_FAILED)
+    # A held branch is classified from git's English refusal. LC_MESSAGES only:
+    # LC_ALL=C would also drop UTF-8 path encoding.
+    env["LC_MESSAGES"] = "C"
+    env["LANGUAGE"] = ""
     return subprocess.run(
         ["git", "-C", str(repo_root), *args],
         capture_output=True,
@@ -836,6 +841,65 @@ def set_workspace_path(conn: sqlite3.Connection, task_id: str, path: Path | str)
 
 def set_branch_name(conn: sqlite3.Connection, task_id: str, branch_name: str) -> None:
     _set_task_column(conn, task_id, "branch_name", str(branch_name))
+
+
+# git: fatal: '<branch>' is already used by worktree at '<path>'
+_HELD_WORKTREE_RE = re.compile(r"already used by worktree at '([^']+)'")
+
+
+def held_worktree_holder(message: str) -> Optional[str]:
+    """Path of the worktree that already has the branch, or ``""`` if unparsed.
+
+    ``None`` when ``message`` is not git's held-branch refusal. The card cannot
+    free that worktree, so the caller records a non-counting ``workspace_held``.
+    """
+    if "already used by worktree" not in message:
+        return None
+    match = _HELD_WORKTREE_RE.search(message)
+    return match.group(1) if match else ""
+
+
+def _stamp_held_worktree(conn: sqlite3.Connection, task_id: str, holder: str) -> None:
+    """Record the holder path on the run just closed for ``task_id``."""
+    row = conn.execute(
+        "SELECT id, metadata FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return
+    meta = _kb._json_dict(row["metadata"])
+    meta["holder"] = holder
+    with _kb.write_txn(conn):
+        conn.execute(
+            "UPDATE task_runs SET metadata = ? WHERE id = ?",
+            (_kb._json_or_null(meta), row["id"]),
+        )
+
+
+def record_unresolved_workspace(
+    conn: sqlite3.Connection, task_id: str, exc: BaseException, *, failure_limit: int,
+) -> bool:
+    """Account a workspace that could not be materialized. Returns True if the
+    breaker parked the card.
+
+    A branch checked out in another live worktree is not the card's fault:
+    outcome ``workspace_held``, counter unchanged, same spaced retry as an
+    infrastructure refusal. Every other resolution error stays ``spawn_failed``.
+    """
+    # Late import: this module is loaded by the dispatcher, which owns the helper.
+    from hermes_cli.kanban_db_dispatch import _record_task_failure
+
+    holder = held_worktree_holder(str(exc))
+    held = holder is not None
+    tripped = _record_task_failure(
+        conn, task_id, f"workspace: {exc}",
+        outcome="workspace_held" if held else "spawn_failed",
+        failure_limit=failure_limit, release_claim=True, end_run=True,
+        infrastructure=held,
+    )
+    if holder:
+        _stamp_held_worktree(conn, task_id, holder)
+    return tripped
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this
