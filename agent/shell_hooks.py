@@ -558,6 +558,15 @@ def _make_callback(spec: ShellHookSpec) -> Callable[..., Optional[dict[str, Any]
     return _callback
 
 
+def is_block_exit(event: str, returncode: Optional[int]) -> bool:
+    """True when ``returncode`` is the block directive for ``event``.
+
+    Exit code 2 blocks only on ``_BLOCKING_EVENTS`` (``pre_tool_call``).
+    The same code on any other event is an ordinary non-zero exit.
+    """
+    return returncode == BLOCK_EXIT_CODE and event in _BLOCKING_EVENTS
+
+
 def _fail_closed_block(spec: ShellHookSpec, reason: str) -> dict[str, Any]:
     return {"action": "block", "message": f"hook {spec.command} failed closed: {reason}"}
 
@@ -595,7 +604,7 @@ def _evaluate_result(
     stderr = r["stderr"].strip()
     if stderr:
         logger.debug("shell hook stderr (event=%s command=%s): %s", spec.event, spec.command, stderr[:_STDERR_MESSAGE_LIMIT])
-    if r["returncode"] == BLOCK_EXIT_CODE and blocking_event:
+    if is_block_exit(spec.event, r["returncode"]):
         parsed = _parse_response(spec.event, r["stdout"])
         if isinstance(parsed, dict) and parsed.get("action") == "block":
             return parsed

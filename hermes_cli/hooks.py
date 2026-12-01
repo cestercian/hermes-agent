@@ -337,7 +337,18 @@ def _doctor_one(spec, shell_hooks) -> int:
             rc = result.get("returncode")
             elapsed = result.get("elapsed_seconds", 0)
             stdout = (result.get("stdout") or "").strip()
-            if not stdout:
+            stderr = (result.get("stderr") or "").strip()
+            # A non-zero exit is a failed smoke run (timeout and bad JSON
+            # already are). Exit 2 on a blocking event is the block
+            # directive, the one non-zero code runtime does not treat as a crash.
+            if rc not in (0, None) and not shell_hooks.is_block_exit(spec.event, rc):
+                problems += 1
+                print(f"      ✗ hook exited with code {rc} ({elapsed}s)")
+                if stderr:
+                    # Same stream label as `hermes hooks test`, cut to the
+                    # width doctor already uses for a bad JSON payload.
+                    print(f"      stderr: {_truncate(stderr, 120)}")
+            elif not stdout:
                 print(f"      ✓ ran clean with empty stdout "
                       f"(exit={rc}, {elapsed}s) — hook is observer-only")
             else:

@@ -201,6 +201,104 @@ class TestHooksDoctor:
         assert "not allowlisted" in out.lower()
         assert "skipped JSON smoke test" in out
 
+    def test_doctor_smoke_test_fails_nonzero_exit(self, tmp_path):
+        """A crashing allowlisted hook is a doctor problem, not "ran clean".
+
+        Runtime logs ``shell hook exited N`` and contributes nothing when the
+        script exits non-zero with empty stdout. Doctor must count that the
+        same way it counts a bad JSON payload: a failure line carrying the
+        exit code and a short stderr tail, then ``N issue(s) found``.
+        """
+        script = _hook_script(
+            tmp_path,
+            "#!/usr/bin/env bash\n"
+            "echo 'ModuleNotFoundError: No module named yaml' >&2\n"
+            "exit 1\n",
+            name="fail-hook.sh",
+        )
+        shell_hooks._record_approval("pre_llm_call", str(script))
+        out = _doctor({
+            "hooks": {"pre_llm_call": [{"command": str(script), "timeout": 5}]},
+        })
+
+        assert "✗ hook exited with code 1" in out
+        assert "ModuleNotFoundError: No module named yaml" in out
+        assert "1 issue(s) found" in out
+        assert "All shell hooks look healthy" not in out
+        assert "ran clean" not in out
+
+    def test_doctor_smoke_exit_follows_runtime_block_rule(self, tmp_path):
+        """Exit 2 is healthy only as a blocking-event directive.
+
+        ``pre_tool_call`` exit 2 is the block signal runtime honors, so
+        doctor must not flag it. The same exit on any other event is an
+        ordinary failure, and valid JSON must not hide a non-zero exit.
+        Exit 0 with empty stdout stays the observer-only success.
+        """
+        observer = _hook_script(
+            tmp_path, "#!/usr/bin/env bash\nexit 0\n", name="observer.sh",
+        )
+        blocker = _hook_script(
+            tmp_path,
+            "#!/usr/bin/env bash\n"
+            "printf '%s\\n' '{\"decision\": \"block\", \"reason\": \"nope\"}'\n"
+            "exit 2\n",
+            name="blocker.sh",
+        )
+        wrong_event = _hook_script(
+            tmp_path, "#!/usr/bin/env bash\nexit 2\n", name="exit2-llm.sh",
+        )
+        json_crash = _hook_script(
+            tmp_path,
+            "#!/usr/bin/env bash\nprintf '%s\\n' '{}'\nexit 1\n",
+            name="json-crash.sh",
+        )
+        shell_hooks._record_approval("on_session_start", str(observer))
+        shell_hooks._record_approval("pre_tool_call", str(blocker))
+        shell_hooks._record_approval("pre_llm_call", str(wrong_event))
+        shell_hooks._record_approval("post_llm_call", str(json_crash))
+        out = _doctor({
+            "hooks": {
+                "on_session_start": [{"command": str(observer)}],
+                "pre_tool_call": [{"command": str(blocker)}],
+                "pre_llm_call": [{"command": str(wrong_event)}],
+                "post_llm_call": [{"command": str(json_crash)}],
+            },
+        })
+
+        observer_out = _hook_section(out, str(observer))
+        blocker_out = _hook_section(out, str(blocker))
+        wrong_out = _hook_section(out, str(wrong_event))
+        crash_out = _hook_section(out, str(json_crash))
+
+        assert "ran clean with empty stdout" in observer_out
+        assert "exit=0" in observer_out
+        assert "✗" not in observer_out
+
+        assert "produced valid JSON" in blocker_out
+        assert "✗ hook exited" not in blocker_out
+
+        assert "✗ hook exited with code 2" in wrong_out
+        assert "✗ hook exited with code 1" in crash_out
+        assert "produced valid JSON" not in crash_out
+
+        assert "2 issue(s) found" in out
+        assert "All shell hooks look healthy" not in out
+
+
+def _doctor(cfg: dict) -> str:
+    with patch("hermes_cli.config.load_config", return_value=cfg):
+        return _run(SimpleNamespace(hooks_action="doctor"))
+
+
+def _hook_section(out: str, command: str) -> str:
+    """The doctor block for one hook, from its header through the next hook."""
+    marker = f"] {command}"
+    start = out.index(marker) + len(marker)
+    rest = out[start:]
+    nxt = rest.find("\n  [")
+    return rest if nxt < 0 else rest[:nxt]
+
 
 def test_print_run_result_shows_decision_for_error_and_timeout():
     """A failing hook's decision must be printed, not hidden by early returns (#115968).
